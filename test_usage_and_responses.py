@@ -11,10 +11,11 @@ from test_claude_worker import FakeClaudeProcess
 
 def test_turn_usage_reports_turn_tokens_and_cost_delta():
     usage = turn_usage({"usage": {"input_tokens": 3, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 20,
-                                  "output_tokens": 7, "iterations": [{}, {}]}, "total_cost_usd": 0.5}, 0.2)
+                                  "output_tokens": 7, "iterations": [{}, {}], "output_tokens_details": {"thinking_tokens": 4}},
+                        "total_cost_usd": 0.5}, 0.2)
     assert usage["input_tokens"] == 3 and usage["cache_read_input_tokens"] == 100
     assert usage["cache_creation_input_tokens"] == 20 and usage["output_tokens"] == 7
-    assert usage["cost_usd"] == pytest.approx(0.3) and usage["api_calls"] == 2
+    assert usage["cost_usd"] == pytest.approx(0.3) and usage["api_calls"] == 2 and usage["thinking_tokens"] == 4
     assert turn_usage({"type": "result"}, 0) is None
 
 
@@ -55,7 +56,7 @@ async def test_worker_yields_usage_per_turn_and_runs_without_mcp(monkeypatch):
 TOOL = {"type": "function", "function": {"name": "get_weather", "description": "Weather of a city",
                                          "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}
 USAGE = {"input_tokens": 5, "cache_read_input_tokens": 9000, "cache_creation_input_tokens": 300,
-         "output_tokens": 40, "cost_usd": 0.0123, "api_calls": 1}
+         "output_tokens": 40, "thinking_tokens": 25, "cost_usd": 0.0123, "api_calls": 1}
 
 
 def _fake_worker(monkeypatch, outputs):
@@ -88,6 +89,7 @@ def test_chat_tool_turns_send_catalogue_once_and_report_real_usage(monkeypatch):
         assert usage["prompt_tokens"] == 9305 and usage["completion_tokens"] == 40
         assert usage["prompt_tokens_details"] == {"cached_tokens": 9000, "cache_write_tokens": 300}
         assert usage["cost"] == pytest.approx(0.0123)
+        assert usage["completion_tokens_details"] == {"reasoning_tokens": 25}
         reply = first.json()["choices"][0]["message"]
         messages += [reply, {"role": "tool", "tool_call_id": reply["tool_calls"][0]["id"], "content": "31 C"}]
         with client.stream("POST", "/v1/chat/completions", json={

@@ -167,7 +167,7 @@ def responses_usage(usage: Optional[Usage]) -> Optional[Dict[str, Any]]:
            "total_tokens": usage.total_tokens,
            "input_tokens_details": {"cached_tokens": details.get("cached_tokens", 0),
                                     "cache_write_tokens": details.get("cache_write_tokens", 0)},
-           "output_tokens_details": {"reasoning_tokens": 0}}
+           "output_tokens_details": {"reasoning_tokens": (usage.completion_tokens_details or {}).get("reasoning_tokens", 0)}}
     if usage.cost is not None:
         out["cost"] = usage.cost
     if usage.estimated:

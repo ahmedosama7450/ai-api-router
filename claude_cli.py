@@ -25,7 +25,8 @@ def turn_usage(result: Dict[str, Any], previous_total_cost: float) -> Optional[D
         "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens")}
     total = result.get("total_cost_usd")
     cost = max(0.0, float(total) - previous_total_cost) if isinstance(total, (int, float)) else 0.0
-    return dict(tokens, cost_usd=cost, api_calls=len(raw.get("iterations") or []) or None,
+    thinking = int((raw.get("output_tokens_details") or {}).get("thinking_tokens") or 0)
+    return dict(tokens, thinking_tokens=thinking, cost_usd=cost, api_calls=len(raw.get("iterations") or []) or None,
                 cache_creation=raw.get("cache_creation"))
 
 
@@ -234,10 +235,10 @@ class ClaudeCodeCLI:
                         worker.total_cost = event.get("total_cost_usd") or worker.total_cost
                         if usage:
                             logger.info("claude worker request=%s session=%r action=usage input=%s cache_read=%s "
-                                        "cache_write=%s output=%s api_calls=%s cost=%.6f",
+                                        "cache_write=%s output=%s thinking=%s api_calls=%s cost=%.6f",
                                         run_id, session_id, usage["input_tokens"], usage["cache_read_input_tokens"],
                                         usage["cache_creation_input_tokens"], usage["output_tokens"],
-                                        usage["api_calls"], usage["cost_usd"])
+                                        usage["thinking_tokens"], usage["api_calls"], usage["cost_usd"])
                             yield {"type": "usage", "usage": usage}
                         if event.get("is_error") or event.get("subtype") != "success":
                             raise RuntimeError(event.get("result") or event.get("error") or "Claude Code CLI failed")

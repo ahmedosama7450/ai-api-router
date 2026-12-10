@@ -430,6 +430,7 @@ def openai_usage(usage: Optional[Dict[str, Any]], prompt: str, reply: str) -> Us
         prompt_tokens=prompt_tokens, completion_tokens=usage["output_tokens"],
         total_tokens=prompt_tokens + usage["output_tokens"],
         prompt_tokens_details={"cached_tokens": cached, "cache_write_tokens": written},
+        completion_tokens_details={"reasoning_tokens": usage.get("thinking_tokens", 0)},
         cost=round(usage["cost_usd"], 8),
     )
 
