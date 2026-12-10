@@ -30,11 +30,12 @@ from models import (
 )
 from claude_cli import ClaudeCodeCLI
 from agy_cli import AgyCLI
-from agy_tools import TOOL_RESULT_SCHEMA, build_tool_prompt, parse_tool_result
+from agy_tools import TOOL_RESULT_SCHEMA, build_incremental_prompt, build_tool_prompt, parse_tool_result
 from message_adapter import MessageAdapter
 from auth import verify_api_key, security, validate_claude_code_auth, get_claude_code_auth_info
 from parameter_validator import ParameterValidator, CompatibilityReporter
 from session_manager import session_manager
+import responses_api
 
 # Load environment variables
 load_dotenv()
@@ -369,8 +370,9 @@ async def generate_agy_tool_completion(
     conversation, system_prompt = MessageAdapter.messages_to_prompt(all_messages)
     prompt = build_tool_prompt(conversation, system_prompt, request)
     new_conversation, _ = MessageAdapter.messages_to_prompt(new_messages)
-    incremental_prompt = build_tool_prompt(new_conversation, system_prompt, request)
+    incremental_prompt = build_incremental_prompt(new_conversation)
     structured_output = None
+    usage = None
     async for chunk in cli_for_model(request.model).run_completion(
         prompt=prompt,
         model=request.model,
@@ -385,6 +387,8 @@ async def generate_agy_tool_completion(
     ):
         if chunk.get("type") == "result":
             structured_output = chunk.get("structured_output")
+        elif chunk.get("type") == "usage":
+            usage = chunk.get("usage")
     if structured_output is None:
         raise HTTPException(status_code=502, detail="Worker returned no structured tool response")
     try:
@@ -402,10 +406,6 @@ async def generate_agy_tool_completion(
     )
     if actual_session_id:
         session_manager.add_assistant_response(actual_session_id, assistant_message)
-    completion_tokens = MessageAdapter.estimate_tokens(
-        content or json.dumps(tool_calls)
-    )
-    prompt_tokens = MessageAdapter.estimate_tokens(prompt)
     return ChatCompletionResponse(
         id=request_id,
         model=request.model,
@@ -413,16 +413,29 @@ async def generate_agy_tool_completion(
             index=0, message=assistant_message,
             finish_reason="tool_calls" if tool_calls else "stop",
         )],
-        usage=Usage(
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            total_tokens=prompt_tokens + completion_tokens,
-        ),
+        usage=openai_usage(usage, prompt, content or json.dumps(tool_calls)),
+    )
+
+
+def openai_usage(usage: Optional[Dict[str, Any]], prompt: str, reply: str) -> Usage:
+    """The worker's real token usage in OpenAI's shape, or a 4-characters-per-token estimate when it has none."""
+    if not usage:
+        prompt_tokens = MessageAdapter.estimate_tokens(prompt)
+        completion_tokens = MessageAdapter.estimate_tokens(reply)
+        return Usage(prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
+                     total_tokens=prompt_tokens + completion_tokens, estimated=True)
+    cached, written = usage["cache_read_input_tokens"], usage["cache_creation_input_tokens"]
+    prompt_tokens = usage["input_tokens"] + cached + written
+    return Usage(
+        prompt_tokens=prompt_tokens, completion_tokens=usage["output_tokens"],
+        total_tokens=prompt_tokens + usage["output_tokens"],
+        prompt_tokens_details={"cached_tokens": cached, "cache_write_tokens": written},
+        cost=round(usage["cost_usd"], 8),
     )
 
 
 async def generate_agy_tool_stream(
-    response: ChatCompletionResponse, request_id: str
+    response: ChatCompletionResponse, request_id: str, include_usage: bool = False
 ) -> AsyncGenerator[str, None]:
     """Emit a valid OpenAI tool-call stream after the structured agy result."""
     choice = response.choices[0]
@@ -451,6 +464,11 @@ async def generate_agy_tool_stream(
         choices=[StreamChoice(index=0, delta={}, finish_reason=choice.finish_reason)],
     )
     yield f"data: {final_chunk.model_dump_json()}\n\n"
+    if include_usage:
+        usage_chunk = ChatCompletionStreamResponse(
+            id=request_id, model=response.model, choices=[], usage=response.usage,
+        )
+        yield f"data: {usage_chunk.model_dump_json(exclude_none=True)}\n\n"
     yield "data: [DONE]\n\n"
 
 
@@ -709,7 +727,8 @@ async def _chat_completions_impl(
             tool_response = await generate_agy_tool_completion(request_body, request_id)
             if request_body.stream:
                 return StreamingResponse(
-                    generate_agy_tool_stream(tool_response, request_id),
+                    generate_agy_tool_stream(tool_response, request_id, bool(
+                        (request_body.stream_options or {}).get("include_usage"))),
                     media_type="text/event-stream",
                 )
             return tool_response
@@ -836,6 +855,33 @@ async def chat_completions(
     )
     async with session_manager.request_lock(request_body.session_id):
         return await _chat_completions_impl(request_body, request, credentials)
+
+
+@app.post("/v1/responses")
+async def responses(
+    request: Request,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+):
+    """OpenAI Responses API subset: function tools and client-side tool search (see responses_api.py)."""
+    await verify_api_key(request, credentials)
+    try:
+        body = await request.json()
+        request_body, facts = responses_api.to_chat_request(body)
+    except (ValueError, ValidationError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if backend_for_model(request_body.model) == "claude":
+        auth_valid, auth_info = validate_claude_code_auth()
+        if not auth_valid:
+            raise HTTPException(status_code=503, detail={"message": "Claude Code authentication failed",
+                                                         "errors": auth_info.get("errors", [])})
+    request_body.session_id = request.headers.get("x-session-id") or request_body.prompt_cache_key
+    response_id = f"resp_{os.urandom(12).hex()}"
+    async with session_manager.request_lock(request_body.session_id):
+        completion = await generate_agy_tool_completion(request_body, f"chatcmpl-{os.urandom(8).hex()}")
+    final = responses_api.response_object(completion, facts["search"], response_id)
+    if body.get("stream"):
+        return StreamingResponse(responses_api.sse_events(final), media_type="text/event-stream")
+    return final
 
 
 @app.get("/v1/models")

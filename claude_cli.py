@@ -13,6 +13,22 @@ logger = logging.getLogger(__name__)
 CLI_EVENT_LINE_LIMIT = 16 * 1024 * 1024
 
 
+def turn_usage(result: Dict[str, Any], previous_total_cost: float) -> Optional[Dict[str, Any]]:
+    """
+    This turn's token usage from a CLI result event. The event's `usage` covers the turn (all its API calls), while
+    `total_cost_usd` is cumulative for the worker process, so the turn's cost is the difference.
+    """
+    raw = result.get("usage")
+    if not isinstance(raw, dict):
+        return None
+    tokens = {key: int(raw.get(key) or 0) for key in (
+        "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens")}
+    total = result.get("total_cost_usd")
+    cost = max(0.0, float(total) - previous_total_cost) if isinstance(total, (int, float)) else 0.0
+    return dict(tokens, cost_usd=cost, api_calls=len(raw.get("iterations") or []) or None,
+                cache_creation=raw.get("cache_creation"))
+
+
 class _ClaudeWorker:
     def __init__(self, session_id: Optional[str] = None):
         self.session_id = session_id
@@ -22,6 +38,7 @@ class _ClaudeWorker:
         self.context_key = None
         self.stderr_task = None
         self.last_used = time.monotonic()
+        self.total_cost = 0.0  # the CLI's total_cost_usd so far (it is cumulative per process)
 
 
 async def _stop_worker(worker: _ClaudeWorker, request_id: str = "shutdown", reason: str = "stop") -> None:
@@ -43,6 +60,7 @@ async def _stop_worker(worker: _ClaudeWorker, request_id: str = "shutdown", reas
         worker.process = None
         worker.command = None
         worker.stderr_task = None
+        worker.total_cost = 0.0
 
 
 class ClaudeCodeCLI:
@@ -126,7 +144,9 @@ class ClaudeCodeCLI:
         if system_prompt:
             command.extend(["--system-prompt", system_prompt])
         if external_tools or disallowed_tools:
-            command.extend(["--tools", ""])
+            # No Claude Code tools: also no MCP servers (claude.ai connectors join after the first turn, adding
+            # their tool definitions and breaking the prompt cache) and no skill/command listing.
+            command.extend(["--tools", "", "--strict-mcp-config", "--disable-slash-commands"])
         elif allowed_tools:
             command.extend(["--allowedTools", ",".join(allowed_tools)])
         if structured_schema is not None:
@@ -210,6 +230,15 @@ class ClaudeCodeCLI:
                         saw_result = True
                         logger.info("claude worker request=%s session=%r action=result subtype=%s cost=%s",
                                     run_id, session_id, event.get("subtype"), event.get("total_cost_usd"))
+                        usage = turn_usage(event, worker.total_cost)
+                        worker.total_cost = event.get("total_cost_usd") or worker.total_cost
+                        if usage:
+                            logger.info("claude worker request=%s session=%r action=usage input=%s cache_read=%s "
+                                        "cache_write=%s output=%s api_calls=%s cost=%.6f",
+                                        run_id, session_id, usage["input_tokens"], usage["cache_read_input_tokens"],
+                                        usage["cache_creation_input_tokens"], usage["output_tokens"],
+                                        usage["api_calls"], usage["cost_usd"])
+                            yield {"type": "usage", "usage": usage}
                         if event.get("is_error") or event.get("subtype") != "success":
                             raise RuntimeError(event.get("result") or event.get("error") or "Claude Code CLI failed")
                         if structured_schema is not None:
