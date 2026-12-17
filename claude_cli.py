@@ -30,6 +30,24 @@ def turn_usage(result: Dict[str, Any], previous_total_cost: float) -> Optional[D
                 cache_creation=raw.get("cache_creation"))
 
 
+def raw_assistant_blocks(event: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """An assistant event's content blocks as kept for diagnostics: text and tool input whole, thinking by size."""
+    out = []
+    for block in (event.get("message") or {}).get("content") or []:
+        if not isinstance(block, dict):
+            continue
+        kind = block.get("type")
+        if kind == "text":
+            out.append({"type": "text", "text": block.get("text") or ""})
+        elif kind == "tool_use":
+            out.append({"type": "tool_use", "name": block.get("name"), "input": block.get("input")})
+        elif kind in ("thinking", "redacted_thinking"):
+            out.append({"type": kind, "chars": len(block.get("thinking") or block.get("data") or "")})
+        else:
+            out.append({"type": kind})
+    return out
+
+
 class _ClaudeWorker:
     def __init__(self, session_id: Optional[str] = None):
         self.session_id = session_id
@@ -187,6 +205,7 @@ class ClaudeCodeCLI:
             completed = False
             saw_result = False
             streamed_current_assistant = False
+            raw_blocks: List[Dict[str, Any]] = []  # the turn's assistant output when a schema is set (diagnostics)
             deadline = time.monotonic() + self.timeout + 5
             try:
                 turn = prompt if fresh or session_id is None else incremental_prompt or prompt
@@ -210,6 +229,8 @@ class ClaudeCodeCLI:
                         raise RuntimeError("Claude Code CLI returned invalid JSON") from exc
                     event_type = event.get("type")
                     if structured_schema is not None and event_type in ("stream_event", "assistant"):
+                        if event_type == "assistant":
+                            raw_blocks += raw_assistant_blocks(event)
                         continue
                     if event_type == "stream_event":
                         inner = event.get("event") or {}
@@ -246,7 +267,10 @@ class ClaudeCodeCLI:
                             structured_output = event.get("structured_output")
                             if not isinstance(structured_output, dict):
                                 raise RuntimeError("Claude Code CLI did not return structured output")
-                            yield {"type": "result", "structured_output": structured_output}
+                            yield {"type": "result", "structured_output": structured_output,
+                                   "raw": {"assistant": raw_blocks, "result": event.get("result"),
+                                           "num_turns": event.get("num_turns"),
+                                           "stop_reason": event.get("stop_reason")}}
                         completed = True
                         break
                 if not saw_result:

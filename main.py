@@ -4,7 +4,7 @@ import asyncio
 import logging
 import secrets
 import string
-from typing import Optional, AsyncGenerator, Dict, Any
+from typing import Optional, AsyncGenerator, Dict, Any, List
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request, Depends
@@ -371,30 +371,63 @@ async def generate_agy_tool_completion(
     prompt = build_tool_prompt(conversation, system_prompt, request)
     new_conversation, _ = MessageAdapter.messages_to_prompt(new_messages)
     incremental_prompt = build_incremental_prompt(new_conversation)
-    structured_output = None
-    usage = None
-    async for chunk in cli_for_model(request.model).run_completion(
-        prompt=prompt,
-        model=request.model,
-        effort=request.agy_effort,
-        structured_schema=TOOL_RESULT_SCHEMA,
-        external_tools=True,
-        request_id=request_id,
-        stream=False,
-        session_id=actual_session_id,
-        incremental_prompt=incremental_prompt,
-        context_key=build_tool_prompt("", system_prompt, request),
-    ):
-        if chunk.get("type") == "result":
-            structured_output = chunk.get("structured_output")
-        elif chunk.get("type") == "usage":
-            usage = chunk.get("usage")
-    if structured_output is None:
-        raise HTTPException(status_code=502, detail="Worker returned no structured tool response")
-    try:
-        content, tool_calls = parse_tool_result(structured_output, request)
-    except ValueError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    context_key = build_tool_prompt("", system_prompt, request)
+    stored_count = len(all_messages) - len(new_messages)
+
+    async def worker_turn(full_prompt: str, turn_prompt: str):
+        structured_output, raw, usage = None, None, None
+        async for chunk in cli_for_model(request.model).run_completion(
+            prompt=full_prompt,
+            model=request.model,
+            effort=request.agy_effort,
+            structured_schema=TOOL_RESULT_SCHEMA,
+            external_tools=True,
+            request_id=request_id,
+            stream=False,
+            session_id=actual_session_id,
+            incremental_prompt=turn_prompt,
+            context_key=context_key,
+        ):
+            if chunk.get("type") == "result":
+                structured_output, raw = chunk.get("structured_output"), chunk.get("raw")
+            elif chunk.get("type") == "usage":
+                usage = chunk.get("usage")
+        if structured_output is None:
+            raise HTTPException(status_code=502, detail="Worker returned no structured tool response")
+        try:
+            return parse_tool_result(structured_output, request), structured_output, raw, usage
+        except ValueError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    (content, tool_calls), structured_output, raw, usage = await worker_turn(prompt, incremental_prompt)
+    if is_empty_reply(content, tool_calls):
+        # An empty reply (no text, no tool call) ends a client's agent loop as if it were done (Phase 6 pilot:
+        # 5/31 runs). Keep what the worker wrote, take a reply it made but did not return, else ask it once more.
+        logger.warning("empty worker reply request=%s session=%r structured_output=%s raw=%s", request_id,
+                       actual_session_id, json.dumps(structured_output)[:2000], json.dumps(raw)[:20000])
+        salvaged = salvage_tool_result(raw, request)
+        if salvaged:
+            content, tool_calls = salvaged
+            logger.warning("empty worker reply request=%s outcome=salvaged tool_calls=%d", request_id,
+                           len(tool_calls))
+        else:
+            (content, tool_calls), structured_output, raw, again = await worker_turn(
+                f"{prompt}\n\n{EMPTY_REPLY_NUDGE}", EMPTY_REPLY_NUDGE)
+            usage = add_usage(usage, again)
+            outcome = "failed" if is_empty_reply(content, tool_calls) else "repaired"
+            logger.warning("empty worker reply request=%s outcome=%s structured_output=%s raw=%s", request_id,
+                           outcome, json.dumps(structured_output)[:2000],
+                           json.dumps(raw)[:20000] if outcome == "failed" else "")
+        if is_empty_reply(content, tool_calls):
+            # A 5xx the client can retry: drop this turn from the session and the worker, so a resent request
+            # starts a fresh worker with the whole conversation.
+            if actual_session_id:
+                session = session_manager.get_session(actual_session_id)
+                if session:
+                    session.messages = session.messages[:stored_count]
+                await cli_for_model(request.model).close_session(actual_session_id)
+            raise HTTPException(status_code=502, detail="Worker returned an empty reply (no content and no tool "
+                                                        "calls) twice; retry the request")
     for call in tool_calls:
         logger.info(
             "program tool requested request=%s call=%s name=%s outcome=requested",
@@ -415,6 +448,61 @@ async def generate_agy_tool_completion(
         )],
         usage=openai_usage(usage, prompt, content or json.dumps(tool_calls)),
     )
+
+
+EMPTY_REPLY_NUDGE = (
+    "Your last reply was empty: content was an empty string and tool_calls was an empty array, so the calling "
+    "program received nothing. Reply again to the same conversation as the JSON object: put the tool calls you "
+    "intended in tool_calls, or your answer to the user in content."
+)
+
+
+def salvage_tool_result(raw: Optional[Dict[str, Any]], request: ChatCompletionRequest):
+    """
+    A non-empty {content, tool_calls} the worker wrote during the turn but did not return as its structured output
+    (a structured-output tool call or a JSON text block), latest first; None when there is none.
+    """
+    candidates = []
+    for block in (raw or {}).get("assistant") or []:
+        if block.get("type") == "tool_use" and isinstance(block.get("input"), dict):
+            candidates.append(block["input"])
+        elif block.get("type") == "text":
+            candidates.append(block.get("text"))
+    candidates.append((raw or {}).get("result"))
+    for candidate in reversed(candidates):
+        if isinstance(candidate, str):
+            text = candidate.strip()
+            if text.startswith("```"):
+                text = text.strip("`").partition("\n")[2]
+            try:
+                candidate = json.loads(text)
+            except (json.JSONDecodeError, TypeError):
+                continue
+        if not isinstance(candidate, dict):
+            continue
+        try:
+            content, tool_calls = parse_tool_result(candidate, request)
+        except ValueError:
+            continue
+        if not is_empty_reply(content, tool_calls):
+            return content, tool_calls
+    return None
+
+
+def is_empty_reply(content: Optional[str], tool_calls: List[Dict[str, Any]]) -> bool:
+    return not tool_calls and not (content or "").strip()
+
+
+def add_usage(first: Optional[Dict[str, Any]], second: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Two worker turns' usage as one (a repaired reply bills both)."""
+    if not first or not second:
+        return first or second
+    out = dict(first)
+    for key in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens",
+                "thinking_tokens", "cost_usd"):
+        out[key] = (first.get(key) or 0) + (second.get(key) or 0)
+    out["api_calls"] = (first.get("api_calls") or 0) + (second.get("api_calls") or 0) or None
+    return out
 
 
 def openai_usage(usage: Optional[Dict[str, Any]], prompt: str, reply: str) -> Usage:
