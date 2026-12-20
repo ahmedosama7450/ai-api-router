@@ -6,6 +6,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from models import ChatCompletionRequest
 
+TOOL_SEARCH_NAME = "tool_search"
+
 
 TOOL_RESULT_SCHEMA: Dict[str, Any] = {
     "type": "object",
@@ -44,7 +46,21 @@ def build_tool_prompt(
         f"Parallel tool calls allowed: {request.parallel_tool_calls}. "
         f"Available program tools: {json.dumps(tools)}."
     )
+    if any(tool["function"]["name"] == TOOL_SEARCH_NAME for tool in tools):
+        instruction += (
+            f" Some program tools are deferred: their definitions are not listed above. Calling {TOOL_SEARCH_NAME} "
+            "loads them; its result in the conversation gives their definitions, and from then on you may call "
+            "them by their own name like the listed tools."
+        )
     return f"{instruction}\n\nSystem instructions: {system_prompt or ''}\n\nConversation:\n{conversation}"
+
+
+def build_incremental_prompt(conversation: str) -> str:
+    """
+    A later turn for a live worker. Its context already holds the instructions, the tools and the system text from
+    the first turn (a change to any of them restarts the worker, see context_key), so only the new messages go.
+    """
+    return f"Conversation (continued):\n{conversation}"
 
 
 def parse_tool_result(
@@ -69,7 +85,7 @@ def parse_tool_result(
             content = nested["content"]
             raw_calls = nested["tool_calls"]
 
-    allowed = {tool.function.name for tool in request.tools or []}
+    allowed = {tool.function.name for tool in request.tools or []} | set(request._loaded_tools)
     choice = request.tool_choice or ("auto" if allowed else "none")
     if choice == "none" and raw_calls:
         raise ValueError("Antigravity returned tool calls when tool_choice is none")

@@ -1,5 +1,5 @@
 from typing import List, Optional, Dict, Any, Union, Literal
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 from datetime import datetime
 import uuid
 import json
@@ -55,6 +55,7 @@ class ChatCompletionRequest(BaseModel):
     top_p: Optional[float] = Field(default=1.0, ge=0, le=1)
     n: Optional[int] = Field(default=1, ge=1)
     stream: Optional[bool] = False
+    stream_options: Optional[Dict[str, Any]] = None
     stop: Optional[Union[str, List[str]]] = None
     max_tokens: Optional[int] = None
     presence_penalty: Optional[float] = Field(default=0, ge=-2, le=2)
@@ -64,6 +65,9 @@ class ChatCompletionRequest(BaseModel):
     session_id: Optional[str] = Field(default=None, description="Optional session ID for conversation continuity")
     prompt_cache_key: Optional[str] = Field(default=None, description="OpenAI cache key; used as session_id when that is absent")
     enable_tools: Optional[bool] = Field(default=False, description="Enable Claude Code tools; with Antigravity use the tools field for program functions")
+    # Set by /v1/responses: deferred tools a tool_search output loaded; callable, but defined in the conversation
+    # rather than in the tool list (so the worker's context key, and its prompt cache, stay the same).
+    _loaded_tools: List[str] = PrivateAttr(default_factory=list)
 
     @model_validator(mode='after')
     def validate_effort(self):
@@ -139,6 +143,12 @@ class Usage(BaseModel):
     prompt_tokens: int
     completion_tokens: int
     total_tokens: int
+    # Real counts from the Claude worker (absent when only estimated): prompt_tokens includes cached tokens, as
+    # in OpenAI's usage; cost is the turn's USD cost as Claude Code computes it.
+    prompt_tokens_details: Optional[Dict[str, int]] = None
+    completion_tokens_details: Optional[Dict[str, int]] = None
+    cost: Optional[float] = None
+    estimated: Optional[bool] = None
 
 
 class ChatCompletionResponse(BaseModel):
@@ -164,6 +174,7 @@ class ChatCompletionStreamResponse(BaseModel):
     model: str
     choices: List[StreamChoice]
     system_fingerprint: Optional[str] = None
+    usage: Optional[Usage] = None
 
 
 class ErrorDetail(BaseModel):
