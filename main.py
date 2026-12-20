@@ -395,29 +395,26 @@ async def generate_agy_tool_completion(
         if structured_output is None:
             raise HTTPException(status_code=502, detail="Worker returned no structured tool response")
         try:
-            return parse_tool_result(structured_output, request), structured_output, raw, usage
+            return parse_tool_result(structured_output, request), raw, usage
         except ValueError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    (content, tool_calls), structured_output, raw, usage = await worker_turn(prompt, incremental_prompt)
+    (content, tool_calls), raw, usage = await worker_turn(prompt, incremental_prompt)
     if is_empty_reply(content, tool_calls):
         # An empty reply (no text, no tool call) ends a client's agent loop as if it were done (Phase 6 pilot:
         # 5/31 runs). Keep what the worker wrote, take a reply it made but did not return, else ask it once more.
-        logger.warning("empty worker reply request=%s session=%r structured_output=%s raw=%s", request_id,
-                       actual_session_id, json.dumps(structured_output)[:2000], json.dumps(raw)[:20000])
+        logger.warning("empty worker reply request=%s outcome=detected", request_id)
         salvaged = salvage_tool_result(raw, request)
         if salvaged:
             content, tool_calls = salvaged
             logger.warning("empty worker reply request=%s outcome=salvaged tool_calls=%d", request_id,
                            len(tool_calls))
         else:
-            (content, tool_calls), structured_output, raw, again = await worker_turn(
+            (content, tool_calls), _, again = await worker_turn(
                 f"{prompt}\n\n{EMPTY_REPLY_NUDGE}", EMPTY_REPLY_NUDGE)
             usage = add_usage(usage, again)
             outcome = "failed" if is_empty_reply(content, tool_calls) else "repaired"
-            logger.warning("empty worker reply request=%s outcome=%s structured_output=%s raw=%s", request_id,
-                           outcome, json.dumps(structured_output)[:2000],
-                           json.dumps(raw)[:20000] if outcome == "failed" else "")
+            logger.warning("empty worker reply request=%s outcome=%s", request_id, outcome)
         if is_empty_reply(content, tool_calls):
             # A 5xx the client can retry: drop this turn from the session and the worker, so a resent request
             # starts a fresh worker with the whole conversation.

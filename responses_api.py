@@ -30,10 +30,16 @@ def _text(content: Any) -> str:
     if content is None or isinstance(content, str):
         return content or ""
     if isinstance(content, list):
-        return "\n".join(
-            part if isinstance(part, str) else part.get("text") or "" if isinstance(part, dict) else ""
-            for part in content
-        )
+        parts = []
+        for part in content:
+            if isinstance(part, dict):
+                text = part.get("text")
+                if text is not None and not isinstance(text, str):
+                    raise ResponsesError("Message content text must be a string")
+                parts.append(text or "")
+            else:
+                parts.append(part if isinstance(part, str) else "")
+        return "\n".join(parts)
     return json.dumps(content)
 
 
@@ -44,28 +50,64 @@ def _function_tool(tool: Dict[str, Any]) -> Dict[str, Any]:
     }}
 
 
+def _objects(value: Any, field: str) -> List[Dict[str, Any]]:
+    if value is None:
+        return []
+    if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
+        raise ResponsesError(f"{field} must be an array of objects")
+    return value
+
+
+def _tool_name(tool: Dict[str, Any], field: str) -> str:
+    name = tool.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise ResponsesError(f"{field} requires a non-empty name")
+    return name
+
+
+def _tool_choice(choice: Any, available: set[str]) -> Any:
+    """Translate Responses named tools to the shape used by Chat Completions."""
+    if not isinstance(choice, dict):
+        return choice
+    nested = choice.get("function")
+    kind = choice.get("type", "function" if isinstance(nested, dict) else None)
+    if kind == "tool_search":
+        name = TOOL_SEARCH_NAME
+    elif kind == "function":
+        choice_function = nested if isinstance(nested, dict) and "name" not in choice else choice
+        name = _tool_name(choice_function, "tool_choice")
+    else:
+        raise ResponsesError("tool_choice must name a function or client tool_search")
+    if name not in available:
+        raise ResponsesError("tool_choice names a function that was not offered")
+    return {"type": "function", "function": {"name": name}}
+
+
 def loaded_tools_text(tools: List[Dict[str, Any]]) -> str:
     """A tool_search_output as the model reads it: the loaded tools' definitions."""
     if not tools:
         return "No tools matched; nothing was loaded."
     lines = [f"<function>{json.dumps(_function_tool(tool)['function'], ensure_ascii=False)}</function>"
-             for tool in tools if isinstance(tool, dict) and tool.get("name")]
-    names = ", ".join(tool["name"] for tool in tools if isinstance(tool, dict) and tool.get("name"))
+             for tool in tools]
+    names = ", ".join(tool["name"] for tool in tools)
     return f"Loaded tools: {names}. Call them by name from now on.\n<functions>\n" + "\n".join(lines) + "\n</functions>"
 
 
-def to_chat_request(body: Dict[str, Any]) -> Tuple[ChatCompletionRequest, Dict[str, Any]]:
+def to_chat_request(body: Any) -> Tuple[ChatCompletionRequest, Dict[str, Any]]:
     """
     (the chat request, facts about the call the reply needs). Raises ResponsesError for what is not supported.
     """
+    if not isinstance(body, dict):
+        raise ResponsesError("Request body must be a JSON object")
     if body.get("previous_response_id"):
         raise ResponsesError("previous_response_id is not supported; send the whole input (store: false)")
     tools, deferred, search = [], set(), False
-    for tool in body.get("tools") or []:
+    for tool in _objects(body.get("tools"), "tools"):
         kind = tool.get("type")
         if kind == "function":
+            name = _tool_name(tool, "function tool")
             if tool.get("defer_loading"):
-                deferred.add(tool["name"])
+                deferred.add(name)
             else:
                 tools.append(_function_tool(tool))
         elif kind == "tool_search":
@@ -85,9 +127,11 @@ def to_chat_request(body: Dict[str, Any]) -> Tuple[ChatCompletionRequest, Dict[s
     messages: List[Dict[str, Any]] = []
     if body.get("instructions"):
         messages.append({"role": "system", "content": body["instructions"]})
-    items = body.get("input") or []
+    items = body.get("input")
     if isinstance(items, str):
         items = [{"role": "user", "content": items}]
+    else:
+        items = _objects(items, "input")
     loaded: List[str] = []
 
     def assistant_with_calls() -> Dict[str, Any]:
@@ -121,20 +165,23 @@ def to_chat_request(body: Dict[str, Any]) -> Tuple[ChatCompletionRequest, Dict[s
         elif kind == "function_call_output":
             messages.append({"role": "tool", "tool_call_id": item.get("call_id"), "content": _text(item.get("output"))})
         elif kind == "tool_search_output":
-            found = [tool for tool in item.get("tools") or [] if isinstance(tool, dict)]
-            loaded += [tool["name"] for tool in found if tool.get("name")]
+            found = _objects(item.get("tools"), "tool_search_output.tools")
+            loaded.extend(_tool_name(tool, "tool_search_output tool") for tool in found)
             messages.append({"role": "tool", "tool_call_id": item.get("call_id"), "content": loaded_tools_text(found)})
         elif kind == "reasoning":
             continue  # this server returns none; a client's own reasoning items cannot be replayed to Claude
         else:
             raise ResponsesError(f"input item type {kind!r} is not supported")
 
-    reasoning = body.get("reasoning") or {}
+    reasoning = body.get("reasoning")
+    if reasoning is not None and not isinstance(reasoning, dict):
+        raise ResponsesError("reasoning must be an object")
+    available = {tool["function"]["name"] for tool in tools} | set(loaded)
     request = ChatCompletionRequest(
         model=body.get("model"), messages=messages, tools=tools or None,
-        tool_choice=body.get("tool_choice"),
+        tool_choice=_tool_choice(body.get("tool_choice"), available),
         parallel_tool_calls=body.get("parallel_tool_calls", True),
-        reasoning_effort=reasoning.get("effort"), stream=bool(body.get("stream")),
+        reasoning_effort=(reasoning or {}).get("effort"), stream=bool(body.get("stream")),
         prompt_cache_key=body.get("prompt_cache_key"),
     )
     request._loaded_tools = list(dict.fromkeys(loaded))

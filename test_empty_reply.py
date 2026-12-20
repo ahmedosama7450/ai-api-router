@@ -49,8 +49,10 @@ def _post(client, body):
 
 
 def test_empty_reply_is_repaired_by_one_more_turn(monkeypatch, caplog):
-    raw = {"assistant": [{"type": "thinking", "chars": 500}, {"type": "text", "text": "Now I will check the weather."},
-                         {"type": "tool_use", "name": "StructuredOutput", "input": EMPTY}], "result": ""}
+    raw = {"assistant": [{"type": "thinking", "chars": 500}, {"type": "text", "text": "private assistant text"},
+                         {"type": "tool_use", "name": "get_weather", "input": {"city": "private tool argument"}},
+                         {"type": "tool_use", "name": "StructuredOutput", "input": EMPTY}],
+           "result": "private result text"}
     main, calls, closed = _worker(monkeypatch, [(EMPTY, raw), (CALL, None)])
     caplog.set_level(logging.WARNING, logger="main")
     with TestClient(main.app) as client:
@@ -62,7 +64,10 @@ def test_empty_reply_is_repaired_by_one_more_turn(monkeypatch, caplog):
     assert calls[1]["session_id"] == "e1" and calls[0]["context_key"] == calls[1]["context_key"]
     assert response["usage"]["output_tokens"] == 2 * USAGE["output_tokens"]  # both turns billed
     assert response["usage"]["cost"] == pytest.approx(2 * USAGE["cost_usd"])
-    assert "Now I will check the weather." in caplog.text and "outcome=repaired" in caplog.text
+    assert "outcome=detected" in caplog.text and "outcome=repaired" in caplog.text
+    assert "private assistant text" not in caplog.text
+    assert "private tool argument" not in caplog.text
+    assert "private result text" not in caplog.text
     assert closed.await_count == 1  # only the first request's check for a stale worker
     main.session_manager.delete_session("e1")
 
@@ -91,8 +96,9 @@ def test_json_text_block_is_salvaged_but_a_tool_not_offered_is_not(monkeypatch):
 
 
 def test_empty_twice_is_a_502_and_the_retry_starts_a_fresh_worker(monkeypatch, caplog):
-    main, calls, closed = _worker(monkeypatch, [(EMPTY, {"assistant": []}), ({"content": " ", "tool_calls": []}, None),
-                                                (CALL, None)])
+    retry_raw = {"assistant": [{"type": "text", "text": "private retry text"},
+                              {"type": "tool_use", "input": {"city": "private retry tool argument"}}]}
+    main, calls, closed = _worker(monkeypatch, [(EMPTY, {"assistant": []}), (EMPTY, retry_raw), (CALL, None)])
     caplog.set_level(logging.WARNING, logger="main")
     body = _body("e3")
     with TestClient(main.app) as client:
@@ -103,6 +109,8 @@ def test_empty_twice_is_a_502_and_the_retry_starts_a_fresh_worker(monkeypatch, c
         status, response = _post(client, body)  # the client's retry: same request
     assert status == 200 and response["output"][0]["name"] == "get_weather"
     assert "outcome=failed" in caplog.text
+    assert "private retry text" not in caplog.text
+    assert "private retry tool argument" not in caplog.text
     assert "Weather in Cairo?" in calls[2]["incremental_prompt"]
     main.session_manager.delete_session("e3")
 

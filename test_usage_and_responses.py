@@ -106,6 +106,44 @@ def test_chat_tool_turns_send_catalogue_once_and_report_real_usage(monkeypatch):
     main.session_manager.delete_session("c1")
 
 
+def test_responses_named_tool_choice(monkeypatch):
+    main, calls = _fake_worker(monkeypatch, [
+        {"content": "", "tool_calls": [{"name": "get_weather", "arguments": {"city": "Cairo"}}]},
+    ])
+    body = {
+        "model": "opus",
+        "input": "Weather in Cairo?",
+        "tools": [{"type": "function", **TOOL["function"]}],
+        "tool_choice": {"type": "function", "name": "get_weather"},
+    }
+    with TestClient(main.app) as client:
+        result = client.post("/v1/responses", json=body)
+        assert result.status_code == 200, result.text
+        assert result.json()["output"][0]["name"] == "get_weather"
+        unknown = client.post("/v1/responses", json={
+            **body, "tool_choice": {"type": "function", "name": "unknown"},
+        })
+        assert unknown.status_code == 400, unknown.text
+        assert "not offered" in unknown.text
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("body", [
+    [],
+    {"model": "opus", "tools": [None]},
+    {"model": "opus", "tools": [{"type": "function"}]},
+    {"model": "opus", "input": [None]},
+    {"model": "opus", "input": [{"role": "user", "content": [{"type": "input_text", "text": 123}]}]},
+    {"model": "opus", "reasoning": ["high"]},
+])
+def test_responses_rejects_malformed_payload_before_starting_worker(monkeypatch, body):
+    main, calls = _fake_worker(monkeypatch, [])
+    with TestClient(main.app) as client:
+        result = client.post("/v1/responses", json=body)
+    assert result.status_code == 400, result.text
+    assert calls == []
+
+
 def test_responses_tool_search_round_trip(monkeypatch):
     main, calls = _fake_worker(monkeypatch, [
         {"content": "", "tool_calls": [{"name": "tool_search", "arguments": {"query": "select:get_weather"}}]},
