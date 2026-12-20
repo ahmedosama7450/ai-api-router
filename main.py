@@ -412,12 +412,17 @@ def _usage_from_chunks(
         )
         if cached:
             extras["prompt_tokens_details"] = {"cached_tokens": int(cached)}
+        written = raw.get("cache_creation_input_tokens")
+        if written:
+            extras.setdefault("prompt_tokens_details", {"cached_tokens": 0})["cache_write_tokens"] = int(written)
+        if raw.get("cost_usd") is not None:
+            extras["cost"] = round(float(raw["cost_usd"]), 8)  # the turn's USD cost as Claude Code computes it
 
         raw_comp_details = raw.get("completion_tokens_details") if isinstance(raw.get("completion_tokens_details"), dict) else {}
         reasoning = (
             raw_comp_details.get("reasoning_tokens")
             if raw_comp_details.get("reasoning_tokens") is not None
-            else raw.get("reasoning_tokens", raw.get("thoughts_token_count"))
+            else raw.get("reasoning_tokens", raw.get("thoughts_token_count", raw.get("thinking_tokens")))
         )
         if reasoning:
             extras["completion_tokens_details"] = {"reasoning_tokens": int(reasoning)}
@@ -474,6 +479,10 @@ async def generate_agy_tool_completion(
         expansion = expand_tool_search(request.tools, all_messages, mode=tool_search_mode)
     except ToolSearchError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if isinstance(request.tool_choice, dict):
+        forced = (request.tool_choice.get("function") or {}).get("name")
+        if forced not in {tool.function.name for tool in request.tools or []}:
+            raise HTTPException(status_code=400, detail="tool_choice names a function that was not offered")
     expanded_all = expansion.messages
     expanded_new = expanded_all[len(all_messages) - len(new_messages):]
     prior_call_names = {
@@ -496,44 +505,77 @@ async def generate_agy_tool_completion(
     incremental_prompt = build_incremental_tool_prompt(
         new_conversation, request, visible_tools=expansion.initial_tools
     )
-    structured_output = None
-    native_calls: List[Dict[str, Any]] = []
-    result_chunks: List[Dict[str, Any]] = []
-    async for chunk in cli_for_model(request.model).run_completion(
-        prompt=prompt,
-        system_prompt=tool_system_prompt(system_prompt),
-        model=request.model,
-        effort=request.agy_effort,
-        structured_schema=TOOL_RESULT_SCHEMA,
-        external_tools=True,
-        request_id=request_id,
-        stream=False,
-        session_id=actual_session_id,
-        incremental_prompt=incremental_prompt,
-        context_key=build_tool_context_key(
-            system_prompt, request, visible_tools=expansion.initial_tools
-        ),
-    ):
-        result_chunks.append(chunk)
-        if chunk.get("type") == "result":
-            structured_output = chunk.get("structured_output")
-            native_calls = chunk.get("native_tool_calls") or []
-    if structured_output is None:
-        raise HTTPException(status_code=502, detail="Worker returned no structured tool response")
+    context_key = build_tool_context_key(
+        system_prompt, request, visible_tools=expansion.initial_tools
+    )
+    stored_count = len(all_messages) - len(new_messages)
     offered = {tool.function.name for tool in expansion.loaded_tools or []}
-    if (native_calls and not structured_output.get("tool_calls")
-            and all(call["name"] in offered for call in native_calls)):
-        # The model called program tools natively; the CLI rejected them, but they are what it asked for.
-        logger.info("program tool native call rescued request=%s names=%s",
-                    request_id, [call["name"] for call in native_calls])
-        structured_output = {"content": "", "tool_calls": native_calls if request.parallel_tool_calls
-                             else native_calls[:1]}
-    try:
-        content, tool_calls = parse_tool_result(
-            structured_output, request, allowed_tools=expansion.loaded_tools
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    def parse(structured_output: Dict[str, Any]):
+        return parse_tool_result(structured_output, request, allowed_tools=expansion.loaded_tools)
+
+    async def worker_turn(full_prompt: str, turn_prompt: str):
+        structured_output, raw = None, None
+        native_calls: List[Dict[str, Any]] = []
+        chunks: List[Dict[str, Any]] = []
+        async for chunk in cli_for_model(request.model).run_completion(
+            prompt=full_prompt,
+            system_prompt=tool_system_prompt(system_prompt),
+            model=request.model,
+            effort=request.agy_effort,
+            structured_schema=TOOL_RESULT_SCHEMA,
+            external_tools=True,
+            request_id=request_id,
+            stream=False,
+            session_id=actual_session_id,
+            incremental_prompt=turn_prompt,
+            context_key=context_key,
+        ):
+            chunks.append(chunk)
+            if chunk.get("type") == "result":
+                structured_output, raw = chunk.get("structured_output"), chunk.get("raw")
+                native_calls = chunk.get("native_tool_calls") or []
+        if structured_output is None:
+            raise HTTPException(status_code=502, detail="Worker returned no structured tool response")
+        if (native_calls and not structured_output.get("tool_calls")
+                and all(call["name"] in offered for call in native_calls)):
+            # The model called program tools natively; the CLI rejected them, but they are what it asked for.
+            logger.info("program tool native call rescued request=%s names=%s",
+                        request_id, [call["name"] for call in native_calls])
+            structured_output = {"content": "", "tool_calls": native_calls if request.parallel_tool_calls
+                                 else native_calls[:1]}
+        try:
+            return parse(structured_output), raw, chunks
+        except ValueError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    (content, tool_calls), raw, result_chunks = await worker_turn(prompt, incremental_prompt)
+    if is_empty_reply(content, tool_calls):
+        # An empty reply (no text, no tool call) ends a client's agent loop as if it were done (Phase 6 pilot:
+        # 5/31 runs). Keep what the worker wrote, take a reply it made but did not return, else ask it once more.
+        logger.warning("empty worker reply request=%s outcome=detected", request_id)
+        salvaged = salvage_tool_result(raw, parse)
+        if salvaged:
+            content, tool_calls = salvaged
+            logger.warning("empty worker reply request=%s outcome=salvaged tool_calls=%d", request_id,
+                           len(tool_calls))
+        else:
+            (content, tool_calls), _, again = await worker_turn(
+                f"{prompt}\n\n{EMPTY_REPLY_NUDGE}", EMPTY_REPLY_NUDGE)
+            # a repaired reply bills both turns
+            result_chunks = [{"usage": add_usage(_raw_usage(result_chunks), _raw_usage(again))}]
+            outcome = "failed" if is_empty_reply(content, tool_calls) else "repaired"
+            logger.warning("empty worker reply request=%s outcome=%s", request_id, outcome)
+        if is_empty_reply(content, tool_calls):
+            # A 5xx the client can retry: drop this turn from the session and the worker, so a resent request
+            # starts a fresh worker with the whole conversation.
+            if actual_session_id:
+                session = session_manager.get_session(actual_session_id)
+                if session:
+                    session.messages = session.messages[:stored_count]
+                await cli_for_model(request.model).close_session(actual_session_id)
+            raise HTTPException(status_code=502, detail="Worker returned an empty reply (no content and no tool "
+                                                        "calls) twice; retry the request")
     for call in tool_calls:
         logger.info(
             "program tool requested request=%s call=%s name=%s outcome=requested",
@@ -571,6 +613,66 @@ async def generate_agy_tool_completion(
         )],
         usage=usage,
     )
+
+
+EMPTY_REPLY_NUDGE = (
+    "Your last reply was empty: content was an empty string and tool_calls was an empty array, so the calling "
+    "program received nothing. Reply again to the same conversation as the JSON object: put the tool calls you "
+    "intended in tool_calls, or your answer to the user in content."
+)
+
+
+def salvage_tool_result(raw: Optional[Dict[str, Any]], parse):
+    """
+    A non-empty {content, tool_calls} the worker wrote during the turn but did not return as its structured output
+    (a structured-output tool call or a JSON text block), latest first; None when there is none.
+    parse: the turn's parse_tool_result, so only offered tools are accepted.
+    """
+    candidates = []
+    for block in (raw or {}).get("assistant") or []:
+        if block.get("type") == "tool_use" and isinstance(block.get("input"), dict):
+            candidates.append(block["input"])
+        elif block.get("type") == "text":
+            candidates.append(block.get("text"))
+    candidates.append((raw or {}).get("result"))
+    for candidate in reversed(candidates):
+        if isinstance(candidate, str):
+            text = candidate.strip()
+            if text.startswith("```"):
+                text = text.strip("`").partition("\n")[2]
+            try:
+                candidate = json.loads(text)
+            except (json.JSONDecodeError, TypeError):
+                continue
+        if not isinstance(candidate, dict):
+            continue
+        try:
+            content, tool_calls = parse(candidate)
+        except ValueError:
+            continue
+        if not is_empty_reply(content, tool_calls):
+            return content, tool_calls
+    return None
+
+
+def is_empty_reply(content: Optional[str], tool_calls: List[Dict[str, Any]]) -> bool:
+    return not tool_calls and not (content or "").strip()
+
+
+def _raw_usage(chunks: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    return next((chunk["usage"] for chunk in reversed(chunks) if isinstance(chunk.get("usage"), dict)), None)
+
+
+def add_usage(first: Optional[Dict[str, Any]], second: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Two worker turns' raw usage as one: numeric counts both report are summed."""
+    if not first or not second:
+        return first or second
+    out = dict(first)
+    for key, value in second.items():
+        if (isinstance(value, (int, float)) and not isinstance(value, bool)
+                and isinstance(first.get(key), (int, float))):
+            out[key] = first[key] + value
+    return out
 
 
 async def generate_agy_tool_stream(

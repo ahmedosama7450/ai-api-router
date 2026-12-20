@@ -59,7 +59,10 @@ def _extract_message_content(raw_content: Any) -> Any:
             elif isinstance(part, dict):
                 ptype = part.get("type")
                 if ptype in ("input_text", "output_text", "text"):
-                    parts.append({"type": "text", "text": part.get("text", "")})
+                    text = part.get("text", "")
+                    if not isinstance(text, str):
+                        raise ValueError(f"{ptype} text must be a string")
+                    parts.append({"type": "text", "text": text})
                 else:
                     parts.append(part)
             else:
@@ -339,6 +342,7 @@ def format_responses_usage(usage: Optional[Usage]) -> Optional[Dict[str, Any]]:
         "output_tokens": usage.completion_tokens,
         "output_tokens_details": {"reasoning_tokens": int(reasoning_tokens or 0)},
         "total_tokens": usage.total_tokens,
+        **({"cost": usage.cost} if getattr(usage, "cost", None) is not None else {}),
     }
 
 

@@ -245,7 +245,9 @@ async def test_claude_worker_returns_structured_output_without_builtin_tools(mon
     chunks = [chunk async for chunk in cli.run_completion(
         "prompt", model="sonnet", structured_schema={"type": "object"}, external_tools=True,
     )]
-    assert chunks == [{"type": "result", "structured_output": structured}]
+    # the text is not streamed as content; it is kept only in the result's raw output (diagnostics)
+    assert chunks == [{"type": "result", "structured_output": structured, "raw": {
+        "assistant": [{"type": "text", "text": "ignored"}], "result": None, "num_turns": None, "stop_reason": None}}]
     assert commands[0][commands[0].index("--tools") + 1] == ""
     assert json.loads(commands[0][commands[0].index("--json-schema") + 1]) == {"type": "object"}
 
