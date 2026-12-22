@@ -191,6 +191,21 @@ def _extract_search_output_references(raw_tools: Any) -> List[Dict[str, Any]]:
     return refs
 
 
+def _add_tool_call(
+    messages: List[Message], turn: Optional[Message], call: Dict[str, Any]
+) -> Message:
+    """
+    Add a call to the assistant turn it belongs to: the Responses API gives each parallel call (and the turn's text)
+    its own output item, while the turn is one assistant message, as this server stores its replies. Splitting a
+    turn into one message per call would make a resent history miss the stored one and restart the session's worker.
+    """
+    if turn is None:
+        turn = Message(role="assistant", content=None, tool_calls=[])
+        messages.append(turn)
+    turn.tool_calls = (turn.tool_calls or []) + [call]
+    return turn
+
+
 def _convert_input_to_messages(
     req: ResponsesRequest,
 ) -> List[Message]:
@@ -202,10 +217,14 @@ def _convert_input_to_messages(
         messages.append(Message(role="user", content=req.input))
         return messages
 
+    # The assistant message the current run of assistant output items belongs to (None between turns).
+    turn: Optional[Message] = None
     for item in req.input:
         if not isinstance(item, dict):
             raise ToolSearchError("Each input item must be an object.")
         itype = item.get("type")
+        if itype not in ("function_call", "tool_search_call"):
+            turn = None
 
         if itype == "function_call":
             call_id = item.get("call_id") or item.get("id") or f"call_{uuid.uuid4().hex}"
@@ -213,19 +232,11 @@ def _convert_input_to_messages(
             args = item.get("arguments", "{}")
             if not isinstance(args, str):
                 args = json.dumps(args, separators=(",", ":"))
-            messages.append(
-                Message(
-                    role="assistant",
-                    content=None,
-                    tool_calls=[
-                        {
-                            "id": call_id,
-                            "type": "function",
-                            "function": {"name": name, "arguments": args},
-                        }
-                    ],
-                )
-            )
+            turn = _add_tool_call(messages, turn, {
+                "id": call_id,
+                "type": "function",
+                "function": {"name": name, "arguments": args},
+            })
             continue
 
         if itype == "tool_search_call":
@@ -233,19 +244,11 @@ def _convert_input_to_messages(
             args = item.get("arguments", {})
             if not isinstance(args, str):
                 args = json.dumps(args, separators=(",", ":"))
-            messages.append(
-                Message(
-                    role="assistant",
-                    content=None,
-                    tool_calls=[
-                        {
-                            "id": call_id,
-                            "type": "function",
-                            "function": {"name": CLIENT_TOOL_SEARCH_NAME, "arguments": args},
-                        }
-                    ],
-                )
-            )
+            turn = _add_tool_call(messages, turn, {
+                "id": call_id,
+                "type": "function",
+                "function": {"name": CLIENT_TOOL_SEARCH_NAME, "arguments": args},
+            })
             continue
 
         if itype == "function_call_output":
@@ -292,6 +295,8 @@ def _convert_input_to_messages(
                     }
                 )
             )
+            if role == "assistant":
+                turn = messages[-1]
             continue
 
         raise ToolSearchError(f"Unsupported input item type '{itype}' in /v1/responses.")

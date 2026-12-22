@@ -61,6 +61,28 @@ def _same_message(stored: Message, sent: Message) -> bool:
     return (stored.content or "").strip() == (sent.content or "").strip() and stored.tool_call_id == sent.tool_call_id
 
 
+def _describe(message: Message) -> str:
+    """A message for the log, without its text: role, call ids, the tool result it answers, content size."""
+    parts = [message.role]
+    if message.tool_calls:
+        parts.append("calls=" + ",".join(str(call.get("id")) for call in message.tool_calls))
+    if message.tool_call_id:
+        parts.append(f"answers={message.tool_call_id}")
+    parts.append(f"chars={len(message.content or '')}")
+    return " ".join(parts)
+
+
+def history_mismatch(stored: List[Message], sent: List[Message]) -> Optional[str]:
+    """Why a resent history does not continue the stored one (None when it does): the first message that differs,
+    or a history that did not grow."""
+    for index, (old, new) in enumerate(zip(stored, sent)):
+        if not _same_message(old, new):
+            return f"message {index} differs: stored [{_describe(old)}], sent [{_describe(new)}]"
+    if len(sent) <= len(stored):
+        return f"{len(sent)} messages sent, {len(stored)} stored"
+    return None
+
+
 class SessionManager:
     """Manages conversation sessions with automatic cleanup."""
     
@@ -200,6 +222,9 @@ class SessionManager:
         ):
             new_messages = messages[len(stored):]
         elif any(message.role == "assistant" for message in messages):
+            # The session's worker is replayed from scratch with no prompt cache: say why, it is costly.
+            logger.warning("Session %s: history does not continue the stored one, rebuilt from the request (%s)",
+                           session_id, history_mismatch(stored, messages))
             session.messages = []
             new_messages = messages
         else:

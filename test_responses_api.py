@@ -316,3 +316,33 @@ def test_responses_validation_errors(monkeypatch):
         )
         assert r3.status_code == 400
         assert "unknown_tool" in r3.text
+
+
+def test_consecutive_function_calls_are_one_assistant_turn():
+    from responses_api import ResponsesRequest, _convert_input_to_messages
+
+    req = ResponsesRequest(
+        model="haiku",
+        input=[
+            {"role": "user", "content": "go"},
+            {"type": "function_call", "call_id": "c1", "name": "a", "arguments": "{}"},
+            {"type": "function_call", "call_id": "c2", "name": "b", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": "1"},
+            {"type": "function_call_output", "call_id": "c2", "output": "2"},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Next:"}]},
+            {"type": "function_call", "call_id": "c3", "name": "a", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c3", "output": "3"},
+            {"type": "function_call", "call_id": "c4", "name": "b", "arguments": "{}"},
+        ],
+    )
+    messages = _convert_input_to_messages(req)
+    shape = [(m.role, m.content, [c["id"] for c in m.tool_calls or []], m.tool_call_id) for m in messages]
+    assert shape == [
+        ("user", "go", [], None),
+        ("assistant", None, ["c1", "c2"], None),
+        ("tool", "1", [], "c1"),
+        ("tool", "2", [], "c2"),
+        ("assistant", "Next:", ["c3"], None),
+        ("tool", "3", [], "c3"),
+        ("assistant", None, ["c4"], None),
+    ]

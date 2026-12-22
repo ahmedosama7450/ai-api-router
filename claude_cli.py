@@ -270,11 +270,13 @@ class ClaudeCodeCLI:
                         turn = turn_usage(event, worker.total_cost)
                         worker.total_cost = event.get("total_cost_usd") or worker.total_cost
                         if turn:
+                            # num_turns: the CLI's model turns for this request; >1 means it re-read the context
                             logger.info("claude worker request=%s session=%r action=usage input=%s cache_read=%s "
-                                        "cache_write=%s output=%s thinking=%s api_calls=%s cost=%.6f",
+                                        "cache_write=%s output=%s thinking=%s api_calls=%s num_turns=%s cost=%.6f",
                                         run_id, session_id, turn["input_tokens"], turn["cache_read_input_tokens"],
                                         turn["cache_creation_input_tokens"], turn["output_tokens"],
-                                        turn["thinking_tokens"], turn["api_calls"], turn["cost_usd"])
+                                        turn["thinking_tokens"], turn["api_calls"], event.get("num_turns"),
+                                        turn["cost_usd"])
                         if event.get("is_error") or event.get("subtype") != "success":
                             raise RuntimeError(event.get("result") or event.get("error") or "Claude Code CLI failed")
                         usage = event.get("usage")

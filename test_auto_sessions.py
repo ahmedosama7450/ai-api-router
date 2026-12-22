@@ -522,3 +522,57 @@ async def test_cache_matches_empty_string_content_when_tool_calls_present():
         tools=tools,
     )
     assert await cache.reserve(followup, {}) == sid
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_responses_parallel_calls_resent_in_full_reuse_process(api, monkeypatch, stream):
+    """A Responses client that resends its whole history (prompt_cache_key, no previous_response_id) replays each
+    parallel call as its own function_call item; they are one assistant turn, so the worker is kept."""
+    client, processes, main = api
+    from test_claude_worker import FakeClaudeProcess
+
+    def structured(self, data):
+        self.turns.append(json.loads(data))
+        output = (
+            {"content": "", "tool_calls": [{"name": "number", "arguments": {"which": "a"}},
+                                           {"name": "number", "arguments": {"which": "b"}}]}
+            if len(self.turns) == 1
+            else {"content": "a=1, b=2", "tool_calls": []}
+        )
+        self.events.put_nowait(
+            json.dumps({"type": "result", "subtype": "success", "structured_output": output}).encode() + b"\n"
+        )
+
+    monkeypatch.setattr(FakeClaudeProcess, "write", structured)
+    tools = [{"type": "function", "name": "number", "parameters": {"type": "object"}}]
+    body = {"model": "haiku", "tools": tools, "prompt_cache_key": "chat-parallel", "parallel_tool_calls": True}
+    history = [{"role": "user", "content": "Get both numbers"}]
+    first = client.post("/v1/responses", json=dict(body, input=history))
+    assert first.status_code == 200, first.text
+    calls = first.json()["output"]
+    assert [item["type"] for item in calls] == ["function_call", "function_call"]
+    # replayed as the ADT assistant does: the output items without their ids, then one result per call
+    history += [{key: value for key, value in item.items() if key != "id"} for item in calls]
+    history += [{"type": "function_call_output", "call_id": item["call_id"], "output": str(n)}
+                for n, item in enumerate(calls, 1)]
+    second = client.post("/v1/responses", json=dict(body, input=history, stream=stream))
+    assert second.status_code == 200, second.text
+    assert "a=1, b=2" in second.text
+    assert len(processes) == 1
+    assert len(processes[0].turns) == 2
+    assert "Get both numbers" not in processes[0].turns[1]["message"]["content"]
+
+
+def test_history_mismatch_names_first_differing_message_without_its_text():
+    from session_manager import history_mismatch
+
+    call = {"id": "call_1", "type": "function", "function": {"name": "a", "arguments": "{}"}}
+    stored = [Message(role="user", content="secret prompt"), Message(role="assistant", tool_calls=[call])]
+    assert history_mismatch(stored, stored + [Message(role="tool", tool_call_id="call_1", content="1")]) is None
+    split = [stored[0], Message(role="assistant", tool_calls=[dict(call, id="call_2")])]
+    reason = history_mismatch(stored, split + [Message(role="tool", tool_call_id="call_2", content="1")])
+    assert reason == ("message 1 differs: stored [assistant calls=call_1 chars=0], "
+                      "sent [assistant calls=call_2 chars=0]")
+    assert "secret" not in history_mismatch([Message(role="user", content="secret prompt")],
+                                            [Message(role="user", content="other"), stored[1]])
+    assert history_mismatch(stored, stored) == "2 messages sent, 2 stored"
